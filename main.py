@@ -1,0 +1,222 @@
+import os, sys, json, threading, datetime as dt
+from PySide6.QtCore import Qt, QTimer, QObject, Signal, QPointF
+from PySide6.QtGui import QCursor, QPainter, QPen, QColor
+from PySide6.QtWidgets import *
+from pynput import keyboard, mouse
+from PIL import Image, ImageDraw, ImageFont
+import config, db, provider, scanner
+
+PINK, GOOD, BAD = "#e8b4c4", "#8fd6a8", "#f07f88"
+QSS = f"""*{{color:#eee6ea;font:13px 'Segoe UI';}} QWidget{{background:#121012;}}
+QFrame#card{{background:#1a1619;border:1px solid #332b30;border-radius:8px;}} QFrame#card QLabel{{background:transparent;border:0;}}
+QPushButton,QLineEdit,QComboBox,QSpinBox,QPlainTextEdit,QListWidget,QTableWidget,QHeaderView::section{{background:#1a1619;border:1px solid #332b30;border-radius:5px;padding:4px;}}
+QPushButton:checked{{background:{PINK};color:#121012;}} QPushButton:hover,*:focus{{border-color:{PINK};}}
+QTabBar::tab{{padding:7px 9px;}} QTabBar::tab:selected{{color:{PINK};border-bottom:2px solid {PINK};}} QTabWidget::pane{{border:0;}}"""
+
+def money(v): return f"${v:,}".replace(",", " ")
+def button(text, fn, check=False):
+    b = QPushButton(text); b.setCheckable(check); b.clicked.connect(fn); return b
+def card(*widgets):
+    f = QFrame(objectName="card"); l = QVBoxLayout(f)
+    for w in widgets: l.addWidget(w)
+    return f
+def table(head):
+    t = QTableWidget(0, len(head)); t.setHorizontalHeaderLabels(head)
+    t.setEditTriggers(QTableWidget.NoEditTriggers); t.setSelectionBehavior(QTableWidget.SelectRows)
+    t.verticalHeader().hide(); t.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch); return t
+def fill(t, rows):
+    t.setSortingEnabled(False); t.setRowCount(len(rows))
+    for i, row in enumerate(rows):
+        for j, v in enumerate(row):
+            it = QTableWidgetItem(); it.setData(Qt.DisplayRole, v); t.setItem(i, j, it)
+    t.setSortingEnabled(True)
+
+class Chart(QWidget):
+    data = []
+    def paintEvent(self, _):
+        if len(self.data) < 2: return
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); p.setPen(QPen(QColor(PINK), 2))
+        lo, hi = min(self.data), max(self.data); w, h = self.width()-8, self.height()-28
+        p.drawPolyline([QPointF(4+w*i/(len(self.data)-1), 14+h*(1-(v-lo)/((hi-lo) or 1))) for i, v in enumerate(self.data)])
+        p.drawText(4, 11, money(hi)); p.drawText(4, self.height()-2, money(lo))
+
+class Bus(QObject):
+    toggle = Signal(); add = Signal(); result = Signal(object); status = Signal(str)
+
+class Popup(QFrame):
+    def __init__(self, add):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus)
+        self.setObjectName("card"); self.setAttribute(Qt.WA_ShowWithoutActivating)
+        l = QVBoxLayout(self); self.text = QLabel(); l.addWidget(self.text); l.addWidget(button("В мой закуп (F6)", add))
+        self.timer = QTimer(self, singleShot=True, timeout=self.hide)
+    def show_at(self, html):
+        self.text.setText(html); self.adjustSize(); c = QCursor.pos()
+        self.move(c.x()-self.width()-16, c.y()+8); self.show(); self.timer.start(5000)
+
+class Main(QWidget):
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.cfg = config.load(); self.bus = Bus(); self.item = None; self.last = None
+        self.busy = self.loading = False; self.resize(680, 520); self.popup = Popup(self.add_last)
+        root = QVBoxLayout(self); top = QHBoxLayout(); root.addLayout(top)
+        top.addWidget(QLabel(f"<b style='color:{PINK};font-size:16px'>Перекуп</b>")); top.addStretch()
+        self.server = QComboBox(); self.server.addItems(self.cfg["servers"]); self.server.setCurrentText(self.cfg["server"])
+        self.server.currentTextChanged.connect(self.set_server); top.addWidget(self.server)
+        pin = button("Поверх", self.pin, True); pin.setChecked(True); top.addWidget(pin)
+        top.addWidget(button("—", self.compact)); top.addWidget(button("✕", QApplication.quit))
+        self.tabs = QTabWidget(); root.addWidget(self.tabs)
+        self.build_tabs()
+        self.status = QLabel(); bottom = QHBoxLayout(); bottom.addWidget(self.status, 1)
+        bottom.addWidget(QSizeGrip(self)); root.addLayout(bottom)
+        self.bus.status.connect(self.on_status); self.bus.result.connect(self.on_result)
+        self.bus.toggle.connect(self.auto.click); self.bus.add.connect(self.add_last)
+        self.mouse = mouse.Controller(); self.pos = (0, 0); self.still = 0; self.done = True
+        QTimer(self, timeout=self.tick).start(50)
+        QTimer(self, timeout=self.refresh).start(self.cfg["interval_min"]*60000)
+        self.keys = keyboard.GlobalHotKeys({"<f4>": self.bus.toggle.emit, "<f6>": self.bus.add.emit}); self.keys.start()
+        self.reload()
+
+    def build_tabs(self):
+        def page(name, *items):
+            w = QWidget(); l = QVBoxLayout(w)
+            for i in items: l.addWidget(i)
+            self.tabs.addTab(w, name)
+        self.summary = QLabel(); self.summary.setWordWrap(True)
+        page("Главный", card(self.summary), button("Обновить цены сейчас", self.refresh))
+        s = QWidget(); g = QGridLayout(s)
+        self.search = QLineEdit(placeholderText="Название предмета", clearButtonEnabled=True)
+        self.search.textChanged.connect(self.find); self.auto = button("Сканер по наведению (F4)", lambda: None, True)
+        self.found = QListWidget(); self.found.currentItemChanged.connect(lambda i, _: i and self.select(i.data(Qt.UserRole)))
+        self.title = QLabel("Выберите предмет"); self.title.setWordWrap(True)
+        self.period = QComboBox(); self.period.addItems(["Неделя", "Месяц"]); self.period.currentIndexChanged.connect(lambda: self.select(self.item))
+        self.avg = QLabel(); self.price = QSpinBox(maximum=2_000_000_000, prefix="$ "); self.chart = Chart(); self.chart.setMinimumHeight(130)
+        g.addWidget(self.search, 0, 0); g.addWidget(self.auto, 0, 1); g.addWidget(self.found, 1, 0); g.addWidget(card(self.title), 2, 0)
+        g.addWidget(card(self.period, self.avg, self.price, button("В мой закуп", self.add_current), self.chart), 1, 1, 2, 1)
+        g.addWidget(button("Тест: загрузить картинку тултипа", self.simulate), 3, 0, 1, 2); self.tabs.addTab(s, "Поисковик")
+        self.buys = table(["№", "Предмет", "Себестоимость", "Дата"])
+        page("Мой закуп", self.buys, button("Продать выбранное", self.sell))
+        self.sales = table(["Предмет", "Куплено за", "Продано за", "Прибыль", "ROI %", "Дата"]); page("Продажи", self.sales)
+        self.filter = QLineEdit(placeholderText="Фильтр по названию или категории"); self.filter.textChanged.connect(self.reload)
+        self.prices = table(["Предмет", "Средняя 30д", "Мин.", "Выгода %", "Тренд %"]); page("Цены", self.filter, self.prices)
+        self.editor = QPlainTextEdit(json.dumps(self.cfg, ensure_ascii=False, indent=2))
+        page("Настройки", self.editor, button("Сохранить настройки", self.save))
+
+    def set_server(self, s):
+        self.cfg["server"] = s; config.save(self.cfg); self.item = self.last = None; self.reload(); self.refresh()
+    def pin(self, on): self.setWindowFlag(Qt.WindowStaysOnTopHint, on); self.show()
+    def compact(self):
+        v = self.tabs.isVisible(); self.tabs.setVisible(not v)
+        if v: self.full = self.size(); self.resize(self.width(), 80)
+        else: self.resize(self.full)
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and e.position().y() < 50: self.windowHandle().startSystemMove()
+    def save(self):
+        try: new = json.loads(self.editor.toPlainText())
+        except ValueError as e: return self.status.setText(f"Ошибка JSON: {e}")
+        config.save(new); self.cfg = config.load()
+        self.server.blockSignals(True); self.server.clear(); self.server.addItems(self.cfg["servers"])
+        self.server.setCurrentText(self.cfg["server"]); self.server.blockSignals(False); self.reload(); self.refresh()
+
+    def refresh(self):
+        if self.loading: return
+        self.loading = True; self.status.setText("Обновление цен…"); cfg = dict(self.cfg)
+        def work():
+            try: msg = provider.refresh(cfg)
+            except Exception as e: msg = f"Не удалось обновить: {e}"
+            self.bus.status.emit(msg)
+        threading.Thread(target=work, daemon=True).start()
+    def on_status(self, msg):
+        self.loading = False; self.status.setText(msg[:90]); self.reload()
+
+    def reload(self, *_):
+        self.names = db.names(self.cfg["server"]); fee = 1-self.cfg["fee_percent"]/100
+        rows = db.q("SELECT id,name,buy_price,bought_at,sell_price,sold_at FROM purchases")
+        fill(self.buys, [(r[0], r[1], r[2], r[3][:10]) for r in rows if r[5] is None])
+        sold = [(r[1], r[2], r[4], round(r[4]*fee-r[2]), round((r[4]*fee-r[2])/r[2]*100, 1) if r[2] else 0, r[5][:10]) for r in rows if r[5]]
+        fill(self.sales, sold)
+        self.summary.setText(f"Предметов в кэше: {len(self.names)}<br>В закупе: {money(sum(r[2] for r in rows if r[5] is None))}<br>Чистая прибыль: <b style='color:{PINK}'>{money(sum(s[3] for s in sold))}</b>")
+        cats = dict(db.q("SELECT id,category FROM items")); out = []; f = self.filter.text().lower()
+        for i, n in self.names.items():
+            if f not in f"{n} {cats.get(i) or ''}".lower(): continue
+            avg, low, cnt = db.stats(i, 30); week = db.stats(i, 7)[0]; hist = db.history(i, 30)
+            if cnt: out.append((n, avg, low, round((avg-hist[-1][1])/avg*100, 1) if avg else 0, round((week-avg)/avg*100, 1) if week and avg else 0))
+        fill(self.prices, out); self.find()
+
+    def find(self, *_):
+        t = scanner.norm(self.search.text()); self.found.clear()
+        for i, n in list((i, n) for i, n in self.names.items() if t in scanner.norm(n))[:50]:
+            it = QListWidgetItem(n); it.setData(Qt.UserRole, i); self.found.addItem(it)
+    def select(self, iid):
+        if iid not in self.names: return
+        self.item = iid; days = 7 if self.period.currentIndex() == 0 else 30
+        avg, low, cnt = db.stats(iid, days); cat, url = db.q("SELECT category,url FROM items WHERE id=?", (iid,))[0]
+        self.title.setTextFormat(Qt.RichText); self.title.setOpenExternalLinks(True)
+        self.title.setText(f"<b>{self.names[iid]}</b><br>{cat or 'Без категории'}" + (f"<br><a href='{url}' style='color:{PINK}'>Открыть на сайте</a>" if url else ""))
+        self.avg.setText(f"<span style='font-size:22px;color:{PINK}'>{money(avg)}</span><br>минимум {money(low)}, цен за период: {cnt}")
+        self.chart.data = [p for _, p in db.history(iid, days)]; self.chart.update()
+    def add_current(self):
+        if self.item and self.price.value():
+            db.buy(self.item, self.names[self.item], self.price.value()); self.reload(); self.status.setText("Добавлено в закуп")
+    def add_last(self):
+        if self.last and self.last[2]:
+            db.buy(*self.last); self.last = None; self.popup.hide(); self.reload(); self.status.setText("Добавлено в закуп")
+        else: self.status.setText("Нет распознанной цены для добавления")
+    def sell(self):
+        r = self.buys.currentRow()
+        if r < 0: return
+        price, ok = QInputDialog.getInt(self, "Продажа", "Цена продажи, $", 0, 0, 2_000_000_000)
+        if ok: db.q("UPDATE purchases SET sell_price=?,sold_at=? WHERE id=?", (price, db.now(), int(self.buys.item(r, 0).text()))); self.reload()
+
+    def scan(self, make_image):
+        if self.busy: return
+        self.busy = True; names, cfg = dict(self.names), dict(self.cfg)
+        def work():
+            try: res = scanner.analyze(make_image(), names, cfg)
+            except Exception as e: res = e
+            self.bus.result.emit(res)
+        threading.Thread(target=work, daemon=True).start()
+    def simulate(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Картинка тултипа", "", "Изображения (*.png *.jpg)")
+        if f: self.scan(lambda: Image.open(f).convert("RGB"))
+    def tick(self):
+        p = tuple(map(int, self.mouse.position))
+        if abs(p[0]-self.pos[0])+abs(p[1]-self.pos[1]) > 4: self.pos, self.still, self.done = p, 0, False; return
+        self.still += 50
+        if self.auto.isChecked() and not self.done and self.still >= self.cfg["hover_ms"] and not self.busy:
+            if QApplication.widgetAt(QCursor.pos()) is None:
+                self.done = True; reg = self.cfg["region"]; self.scan(lambda: scanner.grab(*p, reg))
+    def on_result(self, res):
+        self.busy = False; self.last = None
+        if isinstance(res, Exception): return self.status.setText(f"OCR: {res}"[:90])
+        hit, price = res
+        if not hit: return self.status.setText("Предмет не распознан")
+        name, score, iid = hit
+        if iid not in self.names: return
+        avg, low, _ = db.stats(iid, 30); self.last = (iid, name, price); self.select(iid)
+        diff = ""
+        if price is not None:
+            self.price.setValue(price)
+            if avg:
+                d = price-avg; diff = f"<br><b style='color:{GOOD if d <= 0 else BAD}'>{'+' if d > 0 else '−'}{money(abs(d))} ({d/avg*100:+.1f}%)</b>"
+        self.popup.show_at(f"<b>{name}</b> ({score:.0f}%)<br>На экране: {money(price) if price is not None else 'нет цены'}<br>Средняя: {money(avg)}, мин.: {money(low)}{diff}")
+
+def demo():
+    db.FILE = "demo.db"; db.init()
+    for name, base in (("Кожаная куртка", 12000), ("Кроссовки Air Classic", 8500), ("Золотые часы", 45000)):
+        for d in range(30):
+            ts = (dt.datetime.now()-dt.timedelta(days=d, minutes=5)).isoformat(timespec="minutes")
+            db.upsert(config.load()["server"], {"name": name, "price": base+(d*37 % 11)*base//100, "date": ts, "category": "Одежда"})
+    img = Image.new("RGB", (420, 140), "#1a1619"); d = ImageDraw.Draw(img)
+    for font in ("arial.ttf", "DejaVuSans.ttf"):
+        try: f = ImageFont.truetype(font, 26); break
+        except OSError: f = ImageFont.load_default()
+    d.text((20, 25), "Кожаная куртка", font=f, fill="white"); d.text((20, 80), "Цена: $9 500", font=f, fill="white"); img.save("sample.png")
+
+if __name__ == "__main__":
+    os.chdir(config.BASE)
+    if "--demo" in sys.argv: demo()
+    else: db.init()
+    app = QApplication(sys.argv); app.setStyleSheet(QSS); app.setQuitOnLastWindowClosed(False)
+    w = Main(); w.show()
+    if "--demo" not in sys.argv: w.refresh()
+    sys.exit(app.exec())

@@ -1,0 +1,10 @@
+PySide6
+mss
+pytesseract
+Pillow
+rapidfuzz
+pynput
+requests
+beautifulsoup4
+# только для "browser": true
+playwright
