@@ -99,7 +99,24 @@ class Main(QWidget):
         self.filter = QLineEdit(placeholderText="Фильтр по названию или категории"); self.filter.textChanged.connect(self.reload)
         self.prices = table(["Предмет", "Средняя 30д", "Мин.", "Выгода %", "Тренд %"]); page("Цены", self.filter, self.prices)
         self.editor = QPlainTextEdit(json.dumps(self.cfg, ensure_ascii=False, indent=2))
-        page("Настройки", self.editor, button("Сохранить настройки", self.save))
+        self.catalog_url = QLineEdit(self.cfg["source"].get("url", ""), placeholderText="https://example.com/api/items?server={server}")
+        self.catalog_mode = QComboBox(); self.catalog_mode.addItem("JSON", "json"); self.catalog_mode.addItem("HTML", "html")
+        self.catalog_mode.setCurrentIndex(max(0, self.catalog_mode.findData(self.cfg["source"].get("mode", "json"))))
+        self.servers_list = QListWidget(); self.servers_list.addItems(self.cfg["servers"])
+        self.servers_list.setMaximumHeight(100)
+        if self.cfg["server"]:
+            matches = self.servers_list.findItems(self.cfg["server"], Qt.MatchExactly)
+            if matches: self.servers_list.setCurrentItem(matches[0])
+        self.new_server = QLineEdit(placeholderText="Название сервера")
+        server_controls = QHBoxLayout(); server_controls.addWidget(self.new_server)
+        server_controls.addWidget(button("Добавить сервер", self.add_server))
+        server_controls.addWidget(button("Удалить выбранный", self.remove_server))
+        server_row = QWidget(); server_row.setLayout(server_controls)
+        page("Настройки", QLabel("URL каталога (поддерживается {server} в URL)"), self.catalog_url,
+             QLabel("Формат ответа"), self.catalog_mode, QLabel("Серверы — выберите активный сверху"),
+             self.servers_list, server_row, QLabel("Дополнительные параметры (JSON)"), self.editor,
+             button("Сохранить настройки", self.save))
+        self.editor.setMaximumHeight(140)
 
     def set_server(self, s):
         self.cfg["server"] = s; config.save(self.cfg); self.item = self.last = None; self.reload(); self.refresh()
@@ -113,9 +130,41 @@ class Main(QWidget):
     def save(self):
         try: new = json.loads(self.editor.toPlainText())
         except ValueError as e: return self.status.setText(f"Ошибка JSON: {e}")
+        if not isinstance(new, dict): return self.status.setText("Настройки должны быть JSON-объектом")
+        if not isinstance(new.get("source", {}), dict):
+            return self.status.setText("Параметр source должен быть JSON-объектом")
+        servers = list(dict.fromkeys(self.servers_list.item(i).text().strip()
+                                     for i in range(self.servers_list.count())
+                                     if self.servers_list.item(i).text().strip()))
+        if not servers: return self.status.setText("Добавьте хотя бы один сервер")
+        new.setdefault("source", {})["url"] = self.catalog_url.text().strip()
+        new["source"]["mode"] = self.catalog_mode.currentData()
+        new["servers"] = servers
+        if self.server.currentText() in servers:
+            new["server"] = self.server.currentText()
+        elif new.get("server") not in servers:
+            new["server"] = servers[0]
         config.save(new); self.cfg = config.load()
+        self.editor.setPlainText(json.dumps(self.cfg, ensure_ascii=False, indent=2))
+        self.catalog_url.setText(self.cfg["source"].get("url", ""))
+        self.catalog_mode.setCurrentIndex(max(0, self.catalog_mode.findData(self.cfg["source"].get("mode", "json"))))
+        self.servers_list.clear(); self.servers_list.addItems(self.cfg["servers"])
         self.server.blockSignals(True); self.server.clear(); self.server.addItems(self.cfg["servers"])
         self.server.setCurrentText(self.cfg["server"]); self.server.blockSignals(False); self.reload(); self.refresh()
+
+    def add_server(self):
+        name = self.new_server.text().strip()
+        if not name: return self.status.setText("Введите название сервера")
+        if any(self.servers_list.item(i).text().casefold() == name.casefold()
+               for i in range(self.servers_list.count())):
+            return self.status.setText("Такой сервер уже добавлен")
+        self.servers_list.addItem(name); self.new_server.clear()
+
+    def remove_server(self):
+        row = self.servers_list.currentRow()
+        if row < 0: return self.status.setText("Выберите сервер для удаления")
+        if self.servers_list.count() < 2: return self.status.setText("Нельзя удалить последний сервер")
+        self.servers_list.takeItem(row)
 
     def refresh(self):
         if self.loading: return
@@ -126,7 +175,7 @@ class Main(QWidget):
             self.bus.status.emit(msg)
         threading.Thread(target=work, daemon=True).start()
     def on_status(self, msg):
-        self.loading = False; self.status.setText(msg[:90]); self.reload()
+        self.loading = False; self.status.setText(msg[:180]); self.status.setToolTip(msg); self.reload()
 
     def reload(self, *_):
         self.names = db.names(self.cfg["server"]); fee = 1-self.cfg["fee_percent"]/100
@@ -198,7 +247,7 @@ class Main(QWidget):
             self.price.setValue(price)
             if avg:
                 d = price-avg; diff = f"<br><b style='color:{GOOD if d <= 0 else BAD}'>{'+' if d > 0 else '−'}{money(abs(d))} ({d/avg*100:+.1f}%)</b>"
-        self.popup.show_at(f"<b>{name}</b> ({score:.0f}%)<br>На экране: {money(price) if price is not None else 'нет цены'}<br>Средняя: {money(avg)}, мин.: {money(low)}{diff}")
+        self.popup.show_at(f"<b>{name}</b> ({score:.0f}%)<br>Сервер: {self.cfg['server']}<br>На экране: {money(price) if price is not None else 'нет цены'}<br>Средняя: {money(avg)}, мин.: {money(low)}{diff}")
 
 def demo():
     db.FILE = "demo.db"; db.init()
