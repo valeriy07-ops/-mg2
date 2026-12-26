@@ -1,0 +1,12 @@
+2026-11-15 20:34:16,741 WARNING sniper.tg: Telegram polling error: 'ascii' codec can't encode characters in position 9-16: ordinal not in range(128)
+2026-11-15 20:34:18,742 WARNING sniper.tg: Telegram polling error: 'ascii' codec can't encode characters in position 9-16: ordinal not in range(128)
+2026-11-15 20:34:22,742 WARNING sniper.tg: Telegram polling error: 'ascii' codec can't encode characters in position 9-16: ordinal not in range(128)
+2026-11-15 20:34:30,743 WARNING sniper.tg: Telegram polling error: 'ascii' codec can't encode characters in position 9-16: ordinal not in range(128)
+2026-11-15 20:34:46,744 WARNING sniper.tg: Telegram polling error: 'ascii' codec can't encode characters in position 9-16: ordinal not in range(128)
+2026-11-15 20:35:14,335 WARNING sniper.engine: EMERGENCY STOP
+2026-11-15 20:35:18,745 WARNING sniper.tg: Telegram polling error: 'ascii' codec can't encode characters in position 9-16: ordinal not in range(128)
+2026-11-15 20:36:18,746 WARNING sniper.tg: Telegram polling error: 'ascii' codec can't encode characters in position 9-16: ordinal not in range(128)
+2026-11-15 20:37:18,748 WARNING sniper.tg: Telegram polling error: 'ascii' codec can't encode characters in position 9-16: ordinal not in range(128)
+2026-11-15 20:38:18,749 WARNING sniper.tg: Telegram polling error: 'ascii' codec can't encode characters in position 9-16: ordinal not in range(128)
+2026-11-15 20:39:18,751 WARNING sniper.tg: Telegram polling error: 'ascii' codec can't encode characters in position 9-16: ordinal not in range(128)
+2026-11-15 20:40:18,752 WARNING sniper.tg: Telegram polling error: 'ascii' codec can't encode characters in position 9-16: ordinal not in range(128)

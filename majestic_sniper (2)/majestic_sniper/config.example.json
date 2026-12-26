@@ -1,0 +1,42 @@
+{
+  "default_server": "Orlando",
+  "scan_interval_sec": 60,
+  "budget": 0,
+  "max_alerts_per_session": 20,
+  "db_path": "sniper.db",
+  "telegram": {
+    "token": "ВСТАВЬТЕ_ТОКЕН_ОТ_@BotFather",
+    "allowed_chat_ids": [
+      123456789
+    ]
+  },
+  "sources": {
+    "wiki": {
+      "enabled": true
+    },
+    "feed": {
+      "enabled": false,
+      "url": "",
+      "file": "",
+      "items_path": "",
+      "fields": {
+        "id": "id",
+        "model": "model",
+        "name": "name",
+        "category": "category",
+        "price": "price",
+        "server": "server",
+        "url": "url",
+        "available": "available"
+      },
+      "assume_server": ""
+    }
+  },
+  "analysis": {
+    "history_days": 7,
+    "suspicious_ratio": 0.25,
+    "min_discount_pct": 0,
+    "min_samples": 3,
+    "min_stats_quantity": 3
+  }
+}

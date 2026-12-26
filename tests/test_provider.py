@@ -56,6 +56,22 @@ class ProviderTests(unittest.TestCase):
 
     @patch("provider.db.upsert_many")
     @patch("provider.requests.get")
+    @patch("provider.db.now", return_value="2026-01-02T12:30")
+    def test_refresh_uses_observation_time_not_source_date(self, now, get, upsert_many):
+        get.return_value = Mock(
+            status_code=200,
+            text=json.dumps({"items": [
+                {"name": "Jacket", "price": 1250, "date": "2020-01-01T00:00"},
+            ]}),
+        )
+
+        provider.refresh(self.config)
+
+        self.assertEqual(upsert_many.call_args.args[1][0]["date"], "2026-01-02T12:30")
+        now.assert_called_once_with()
+
+    @patch("provider.db.upsert_many")
+    @patch("provider.requests.get")
     def test_refresh_imports_ordinary_html(self, get, upsert_many):
         self.config["source"].update(
             mode="html",
@@ -112,6 +128,8 @@ class ProviderTests(unittest.TestCase):
         message = provider.refresh(self.config)
 
         self.assertIn("записей: 1", message)
+        self.assertIn("каталог HTTP/разбор:", message)
+        self.assertIn("Wiki-фото индекс:", message)
         self.assertIn("ID фото: 1/1", message)
         get.assert_called_once_with("https://majestic.market/RU1/clothes")
         row = upsert_many.call_args.args[1][0]
@@ -137,7 +155,7 @@ class ProviderTests(unittest.TestCase):
     @patch("provider.wiki_images.load_catalog", return_value=({}, None))
     @patch("provider.db.upsert_many")
     @patch("provider._get")
-    def test_majestic_groups_same_item_name_using_sales_weighted_average(self, get, upsert_many, load_catalog):
+    def test_majestic_separates_same_name_variants_and_merges_duplicate_identifiers(self, get, upsert_many, load_catalog):
         self.config.update(server="RU1")
         self.config["source"] = {
             "mode": "majestic",
@@ -149,9 +167,14 @@ class ProviderTests(unittest.TestCase):
                 "serverId": "RU1",
                 "clothesStatistics": [
                     {"itemName": "Jacket", "averagePrice": 100, "minPrice": 50,
-                     "maxPrice": 120, "soldCount": 1, "drawable": 10},
+                     "maxPrice": 120, "soldCount": 1, "gender": 0, "component": 1,
+                     "drawable": 10, "texture": 0, "isProp": 0},
                     {"itemName": "Jacket", "averagePrice": 300, "minPrice": 200,
-                     "maxPrice": 500, "soldCount": 3, "drawable": 11},
+                     "maxPrice": 500, "soldCount": 3, "gender": 0, "component": 1,
+                     "drawable": 10, "texture": 0, "isProp": 0},
+                    {"itemName": "Jacket", "averagePrice": 700, "minPrice": 600,
+                     "maxPrice": 800, "soldCount": 5, "gender": 1, "component": 1,
+                     "drawable": 10, "texture": 0, "isProp": 0},
                 ],
             },
         }
@@ -160,10 +183,40 @@ class ProviderTests(unittest.TestCase):
         provider.refresh(self.config)
 
         rows = upsert_many.call_args.args[1]
-        self.assertEqual(len(rows), 1)
-        self.assertEqual((rows[0]["price"], rows[0]["min_price"], rows[0]["max_price"]), (250, 50, 500))
-        self.assertEqual(rows[0]["sold_count"], 4)
-        self.assertIn("Вариантов: 2", rows[0]["category"])
+        self.assertEqual(len(rows), 2)
+        male = next(row for row in rows if "gender=0" in row["category"])
+        female = next(row for row in rows if "gender=1" in row["category"])
+        self.assertEqual((male["price"], male["min_price"], male["max_price"]), (250, 50, 500))
+        self.assertEqual(male["sold_count"], 4)
+        self.assertEqual(female["price"], 700)
+        self.assertNotEqual(male["_identity_key"], female["_identity_key"])
+
+    @patch("provider.wiki_images.load_catalog", return_value=({}, None))
+    @patch("provider.db.upsert_many")
+    @patch("provider._get")
+    def test_majestic_identity_includes_every_available_clothing_identifier(self, get, upsert_many, load_catalog):
+        self.config.update(server="RU1")
+        self.config["source"] = {"mode": "majestic", "url": provider.MAJESTIC_URL_TEMPLATE}
+        base = {
+            "itemName": "Jacket", "averagePrice": 100, "gender": 0, "component": 0,
+            "drawable": 0, "texture": 0, "isProp": 0,
+        }
+        items = [base]
+        for key in provider.wiki_images.IDENTIFIER_FIELDS:
+            variant = dict(base)
+            variant[key] = 1
+            items.append(variant)
+        payload = {
+            "serverId": "RU1",
+            "data": {"serverId": "RU1", "clothesStatistics": items},
+        }
+        get.return_value = f"<script>window.__DATA__={json.dumps(payload)};</script>"
+
+        provider.refresh(self.config)
+
+        rows = upsert_many.call_args.args[1]
+        self.assertEqual(len(rows), len(provider.wiki_images.IDENTIFIER_FIELDS) + 1)
+        self.assertEqual(len({row["_identity_key"] for row in rows}), len(rows))
 
     @patch("provider.wiki_images.load_catalog", return_value=({}, None))
     @patch("provider.db.upsert_many")
@@ -268,6 +321,98 @@ class ProviderTests(unittest.TestCase):
                 self.assertTrue({"market_min", "market_max", "sold_count"}.issubset(columns))
             finally:
                 db.FILE = original_file
+
+    def test_init_migrates_legacy_history_to_one_latest_snapshot_per_day(self):
+        original_file = db.FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            db.FILE = os.path.join(tmp, "legacy.db")
+            try:
+                connection = sqlite3.connect(db.FILE)
+                try:
+                    connection.executescript(
+                        "CREATE TABLE items(id INTEGER PRIMARY KEY, server TEXT, name TEXT, "
+                        "category TEXT, url TEXT, image TEXT, UNIQUE(server,name));"
+                        "CREATE TABLE prices(item_id INTEGER REFERENCES items(id), price INTEGER, "
+                        "ts TEXT, UNIQUE(item_id,ts,price));"
+                        "CREATE TABLE purchases(id INTEGER PRIMARY KEY, item_id INTEGER, name TEXT, "
+                        "buy_price INTEGER, bought_at TEXT, sell_price INTEGER, sold_at TEXT);"
+                        "INSERT INTO items(id,server,name) VALUES(41,'RU1','Jacket');"
+                        "INSERT INTO prices(item_id,price,ts) VALUES"
+                        "(41,100,'2026-01-01T09:00'),(41,125,'2026-01-01T12:00'),"
+                        "(41,130,'2026-01-02T12:00');"
+                        "INSERT INTO purchases(id,item_id,name,buy_price,bought_at) "
+                        "VALUES(7,41,'Jacket',80,'2026-01-01T13:00');"
+                    )
+                finally:
+                    connection.close()
+
+                db.init()
+
+                self.assertEqual(db.names("RU1"), {41: "Jacket"})
+                self.assertEqual(db.history(41, 10000), [
+                    ("2026-01-01T12:00", 125),
+                    ("2026-01-02T12:00", 130),
+                ])
+                self.assertEqual(db.q("SELECT id,item_id FROM purchases"), [(7, 41)])
+                self.assertEqual(
+                    db.q("SELECT identity_key FROM items WHERE id=41"),
+                    [("name:Jacket",)],
+                )
+                db.init()
+                self.assertEqual(db.q("PRAGMA foreign_key_check"), [])
+                db.upsert("RU1", {
+                    "name": "Jacket", "_identity_key": "source:variant",
+                    "price": 200, "date": "2026-01-03T12:00",
+                })
+                self.assertEqual(len(db.q("SELECT id FROM items WHERE server='RU1'")), 2)
+            finally:
+                db.FILE = original_file
+
+    def test_repeated_same_day_refresh_updates_snapshot_without_inflating_count(self):
+        original_file = db.FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            db.FILE = os.path.join(tmp, "daily.db")
+            try:
+                db.init()
+                self.config.update(server="RU1")
+                self.config["source"] = {
+                    "mode": "majestic",
+                    "url": provider.MAJESTIC_URL_TEMPLATE,
+                }
+
+                def source_page(price):
+                    payload = {
+                        "serverId": "RU1",
+                        "data": {
+                            "serverId": "RU1",
+                            "clothesStatistics": [{
+                                "itemName": "Jacket", "averagePrice": price, "soldCount": 4,
+                                "gender": 0, "component": 1, "drawable": 10,
+                                "texture": 0, "isProp": 0,
+                            }],
+                        },
+                    }
+                    return f"<script>window.__DATA__={json.dumps(payload)};</script>"
+
+                with patch("provider._get", side_effect=[source_page(100), source_page(120)]), \
+                     patch("provider.wiki_images.load_catalog", return_value=({}, None)):
+                    provider.refresh(self.config)
+                    provider.refresh(self.config)
+
+                iid = next(iter(db.names("RU1")))
+                snapshots = db.history(iid, 7)
+                self.assertEqual(len(snapshots), 1)
+                self.assertEqual(snapshots[0][1], 120)
+                self.assertEqual(db.stats(iid, 7), (120, 120, 1))
+                self.assertEqual(db.q("SELECT COUNT(*) FROM prices WHERE item_id=?", (iid,)), [(1,)])
+            finally:
+                db.FILE = original_file
+
+    def test_low_sales_count_is_marked_as_low_confidence(self):
+        self.assertEqual(db.confidence_label(0), " — мало данных")
+        self.assertEqual(db.confidence_label(2), " — мало данных")
+        self.assertEqual(db.confidence_label(3), "")
+        self.assertEqual(db.confidence_label(None), "")
 
     def test_refresh_populates_catalog_cache_with_one_bulk_write(self):
         original_file = db.FILE

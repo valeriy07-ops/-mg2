@@ -97,21 +97,27 @@ class Main(QWidget):
         self.image.setTextFormat(Qt.PlainText); self.image.setAlignment(Qt.AlignCenter); self.image.setMinimumSize(150, 120)
         self.image.setStyleSheet("background:#1a1619;border:1px dashed #51434b;border-radius:8px;color:#a99ba2;")
         self.period = QComboBox(); self.period.addItems(["Неделя", "Месяц"]); self.period.currentIndexChanged.connect(lambda: self.select(self.item))
-        self.avg = QLabel(); self.market_price = QLabel("Рыночная оценка: выберите предмет")
+        self.avg = QLabel()
+        self.market_price = QLabel("Значение из каталога: выберите предмет")
+        self.history_label = QLabel("История: наблюдаемые агрегатные снимки источника (не отдельные продажи; максимум 1 в день)")
         self.price = QSpinBox(maximum=2_000_000_000, prefix="$ ")
         self.price.valueChanged.connect(self.update_profit)
         self.profit = QLabel("Введите цену покупки")
         self.chart = Chart(); self.chart.setMinimumHeight(130)
         g.addWidget(self.search, 0, 0); g.addWidget(self.auto, 0, 1); g.addWidget(self.found, 1, 0)
         g.addWidget(card(self.image, self.title), 2, 0)
-        g.addWidget(card(self.period, self.market_price, self.avg, QLabel("Цена покупки (или цена с экрана OCR)"),
+        g.addWidget(card(self.period, self.market_price, self.avg, self.history_label,
+                         QLabel("Цена покупки (или цена с экрана OCR)"),
                          self.price, self.profit, button("В мой закуп", self.add_current), self.chart), 1, 1, 2, 1)
         g.addWidget(button("Тест: загрузить картинку тултипа", self.simulate), 3, 0, 1, 2); self.tabs.addTab(s, "Поисковик")
         self.buys = table(["№", "Предмет", "Себестоимость", "Дата"])
         page("Мой закуп", self.buys, button("Продать выбранное", self.sell))
         self.sales = table(["Предмет", "Куплено за", "Продано за", "Прибыль", "ROI %", "Дата"]); page("Продажи", self.sales)
         self.filter = QLineEdit(placeholderText="Фильтр по названию или категории"); self.filter.textChanged.connect(self.reload)
-        self.prices = table(["Предмет", "Средняя 30д", "Мин.", "Δ к средней %", "Тренд %"]); page("Цены", self.filter, self.prices)
+        self.prices = table([
+            "Предмет", "Среднее снимков 30д", "Мин.", "Δ к последней оценке %", "Тренд %",
+            "Продаж / качество",
+        ]); page("Цены", self.filter, self.prices)
         self.editor = QPlainTextEdit(json.dumps(self.cfg, ensure_ascii=False, indent=2))
         self.catalog_url = QLineEdit(self.cfg["source"].get("url", ""), placeholderText="https://example.com/api/items?server={server}")
         self.catalog_mode = QComboBox(); self.catalog_mode.addItem("JSON", "json"); self.catalog_mode.addItem("HTML", "html")
@@ -215,6 +221,13 @@ class Main(QWidget):
     def reload(self, *_):
         market_rows = db.catalog_rows(self.cfg["server"], 30)
         self.names = {row[0]: row[1] for row in market_rows}
+        self.display_names = {}
+        for row in market_rows:
+            iid, name, category = row[:3]
+            suffix = category[4:] if category and category.startswith("ID: ") else (
+                category if category and category.startswith("Вариант без ID") else None
+            )
+            self.display_names[iid] = f"{name} [{suffix}]" if suffix else name
         fee = 1-self.cfg["fee_percent"]/100
         rows = db.q("SELECT id,name,buy_price,bought_at,sell_price,sold_at FROM purchases")
         fill(self.buys, [(r[0], r[1], r[2], r[3][:10]) for r in rows if r[5] is None])
@@ -223,17 +236,26 @@ class Main(QWidget):
         self.summary.setText(f"Предметов в кэше: {len(self.names)}<br>В закупе: {money(sum(r[2] for r in rows if r[5] is None))}<br>Чистая прибыль: <b style='color:{PINK}'>{money(sum(s[3] for s in sold))}</b>")
         out = []; f = self.filter.text().lower()
         for row in market_rows:
-            _, name, category, avg, low, count, week_avg, latest, *_ = row
+            _, name, category, avg, low, count, week_avg, latest, _, _, sold_count = row
             if f not in f"{name} {category or ''}".lower(): continue
             if count:
-                out.append((name, avg, low, round((avg-latest)/avg*100, 1) if avg and latest else 0,
-                            round((week_avg-avg)/avg*100, 1) if avg and week_avg else 0))
+                sales_status = (
+                    f"{sold_count}{db.confidence_label(sold_count)}"
+                    if sold_count is not None else "не указано"
+                )
+                out.append((
+                    name, avg, low, round((avg-latest)/avg*100, 1) if avg and latest else 0,
+                    round((week_avg-avg)/avg*100, 1) if avg and week_avg else 0, sales_status,
+                ))
         fill(self.prices, out); self.find()
 
     def find(self, *_):
         t = scanner.norm(self.search.text()); self.found.clear()
-        for i, n in list((i, n) for i, n in self.names.items() if t in scanner.norm(n))[:50]:
-            it = QListWidgetItem(n); it.setData(Qt.UserRole, i); self.found.addItem(it)
+        for i, n in list(
+            (i, n) for i, n in self.names.items()
+            if t in scanner.norm(n) or t in scanner.norm(self.display_names.get(i, n))
+        )[:50]:
+            it = QListWidgetItem(self.display_names.get(i, n)); it.setData(Qt.UserRole, i); self.found.addItem(it)
     def select(self, iid):
         if iid not in self.names: return
         changed_item = self.item != iid
@@ -254,11 +276,20 @@ class Main(QWidget):
         if photo_url:
             self.load_photo(iid, photo_url)
         self.market_value = current_avg
-        self.market_price.setText(f"Рыночная средняя (Majestic): {money(current_avg)}")
-        details = f"Истор. средняя {money(avg)}, минимум {money(market_min if market_min is not None else low)}"
+        source_label = (
+            "Среднее источника (не цена активного объявления)"
+            if self.cfg["source"].get("mode") == "majestic" else "Значение из каталога"
+        )
+        self.market_price.setText(f"{source_label}: {money(current_avg)}")
+        details = f"Среднее снимков за период {money(avg)}, минимум {money(market_min if market_min is not None else low)}"
         if market_max is not None: details += f", максимум {money(market_max)}"
-        if sold_count is not None: details += f", продаж: {sold_count}"
-        self.avg.setText(f"<span style='font-size:22px;color:{PINK}'>{money(current_avg)}</span><br>{details}, наблюдений: {cnt}")
+        if sold_count is not None:
+            details += f", продаж: {sold_count}{db.confidence_label(sold_count)}"
+        self.avg.setText(
+            f"<span style='font-size:22px;color:{PINK}'>{money(current_avg)}</span><br>"
+            f"{details}, дней со снимком: {cnt}"
+        )
+        self.history_label.setText("История: наблюдаемые агрегатные снимки источника (не отдельные продажи; максимум 1 в день)")
         self.chart.data = [p for _, p in db.history(iid, days)]; self.chart.update()
         self.update_profit()
 
@@ -304,7 +335,7 @@ class Main(QWidget):
         roi = net/buy_price*100
         color = GOOD if net >= 0 else BAD
         self.profit.setText(
-            f"<span style='color:{color}'>Оценка прибыли: {money(net)} ({roi:+.1f}%)</span>"
+            f"<span style='color:{color}'>Расчёт по оценке источника: {money(net)} ({roi:+.1f}%)</span>"
         )
     def add_current(self):
         if self.item and self.price.value():
@@ -344,6 +375,9 @@ class Main(QWidget):
         hit, price = res
         if not hit: return self.ocr_status.setText("OCR: предмет не распознан")
         name, score, iid = hit
+        if iid is None:
+            self.ocr_status.setText(f"OCR: {name} — несколько вариантов; выберите предмет вручную")
+            return
         if iid not in self.names:
             self.ocr_status.setText(f"OCR: {name} не найден в кэше сервера")
             return
@@ -357,8 +391,17 @@ class Main(QWidget):
                 d = price-avg; diff = f"<br><b style='color:{GOOD if d <= 0 else BAD}'>{'+' if d > 0 else '−'}{money(abs(d))} ({d/avg*100:+.1f}%)</b>"
         details = f", мин.: {money(market_min if market_min is not None else low)}"
         if market_max is not None: details += f", макс.: {money(market_max)}"
-        if sold_count is not None: details += f", продаж: {sold_count}"
-        self.popup.show_at(f"<b>{escape(name)}</b> ({score:.0f}%)<br>Сервер: {self.cfg['server']}<br>На экране: {money(price) if price is not None else 'нет цены'}<br>Средняя: {money(avg)}{details}{diff}")
+        if sold_count is not None:
+            details += f", продаж: {sold_count}{db.confidence_label(sold_count)}"
+        source_label = (
+            "Среднее источника (не цена активного объявления)"
+            if self.cfg["source"].get("mode") == "majestic" else "Значение из каталога"
+        )
+        self.popup.show_at(
+            f"<b>{escape(name)}</b> ({score:.0f}%)<br>Сервер: {self.cfg['server']}"
+            f"<br>На экране: {money(price) if price is not None else 'нет цены'}"
+            f"<br>{source_label}: {money(avg)}{details}{diff}"
+        )
         self.ocr_status.setText(f"OCR: {name} ({score:.0f}%)")
 
 def demo():

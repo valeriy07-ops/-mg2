@@ -36,7 +36,7 @@ def _search_index(entries):
         normalized = norm(name)
         if normalized:
             candidates.append(normalized)
-            labels.setdefault(normalized, (name, iid))
+            labels.setdefault(normalized, []).append((name, iid))
     return tuple(candidates), labels
 
 def match(text, names, minimum):
@@ -46,7 +46,9 @@ def match(text, names, minimum):
         if sum(c.isalpha() for c in line) < 3: continue
         hit = process.extractOne(norm(line), candidates, scorer=fuzz.token_sort_ratio, score_cutoff=minimum)
         if hit and (not best or hit[1] > best[1]):
-            name, iid = labels[hit[0]]
+            matches = labels[hit[0]]
+            name = matches[0][0]
+            iid = matches[0][1] if len(matches) == 1 else None
             best = (name, hit[1], iid)
     return best
 
