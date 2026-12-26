@@ -1,0 +1,19 @@
+name: build-exe
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt pyinstaller
+      - run: pyinstaller --noconfirm --windowed --name Perekup main.py
+      - run: choco install tesseract -y --no-progress
+      - shell: pwsh
+        run: |
+          Copy-Item "C:\Program Files\Tesseract-OCR" dist\Perekup\tesseract -Recurse
+          Invoke-WebRequest https://github.com/tesseract-ocr/tessdata_fast/raw/main/rus.traineddata -OutFile dist\Perekup\tesseract\tessdata\rus.traineddata
+          Set-Content dist\Perekup\demo.bat 'start "" "%~dp0Perekup.exe" --demo' -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with: { name: Perekup-windows, path: dist/Perekup }
