@@ -1,11 +1,11 @@
 import os, sys, json, threading, datetime as dt
 from html import escape
 from PySide6.QtCore import Qt, QTimer, QObject, Signal, QPointF
-from PySide6.QtGui import QCursor, QPainter, QPen, QColor
+from PySide6.QtGui import QCursor, QPainter, QPen, QColor, QPixmap
 from PySide6.QtWidgets import *
 from pynput import keyboard, mouse
 from PIL import Image, ImageDraw, ImageFont
-import config, db, provider, scanner
+import config, db, provider, scanner, image_cache
 
 PINK, GOOD, BAD = "#e8b4c4", "#8fd6a8", "#f07f88"
 QSS = f"""*{{color:#eee6ea;font:13px 'Segoe UI';}} QWidget{{background:#121012;}}
@@ -42,7 +42,7 @@ class Chart(QWidget):
         p.drawText(4, 11, money(hi)); p.drawText(4, self.height()-2, money(lo))
 
 class Bus(QObject):
-    toggle = Signal(); add = Signal(); result = Signal(object); status = Signal(str)
+    toggle = Signal(); add = Signal(); result = Signal(object); status = Signal(str); photo = Signal(int, str, str)
 
 class Popup(QFrame):
     def __init__(self, add):
@@ -58,6 +58,7 @@ class Main(QWidget):
     def __init__(self):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.cfg = config.load(); self.bus = Bus(); self.item = None; self.last = None
+        self.photo_cache = {}; self.photo_pending = set()
         self.busy = self.loading = False; self.resize(680, 520); self.popup = Popup(self.add_last)
         root = QVBoxLayout(self); top = QHBoxLayout(); root.addLayout(top)
         top.addWidget(QLabel(f"<b style='color:{PINK};font-size:16px'>Перекуп</b>")); top.addStretch()
@@ -67,9 +68,12 @@ class Main(QWidget):
         top.addWidget(button("—", self.compact)); top.addWidget(button("✕", QApplication.quit))
         self.tabs = QTabWidget(); root.addWidget(self.tabs)
         self.build_tabs()
-        self.status = QLabel(); bottom = QHBoxLayout(); bottom.addWidget(self.status, 1)
+        self.status = QLabel("Каталог: ещё не обновлялся")
+        self.ocr_status = QLabel("OCR: ожидание")
+        bottom = QHBoxLayout(); bottom.addWidget(self.status, 1); bottom.addWidget(self.ocr_status)
         bottom.addWidget(QSizeGrip(self)); root.addLayout(bottom)
         self.bus.status.connect(self.on_status); self.bus.result.connect(self.on_result)
+        self.bus.photo.connect(self.on_photo)
         self.bus.toggle.connect(self.auto.click); self.bus.add.connect(self.add_last)
         self.mouse = mouse.Controller(); self.pos = (0, 0); self.still = 0; self.done = True
         QTimer(self, timeout=self.tick).start(50)
@@ -89,16 +93,25 @@ class Main(QWidget):
         self.search.textChanged.connect(self.find); self.auto = button("Сканер по наведению (F4)", lambda: None, True)
         self.found = QListWidget(); self.found.currentItemChanged.connect(lambda i, _: i and self.select(i.data(Qt.UserRole)))
         self.title = QLabel("Выберите предмет"); self.title.setWordWrap(True)
+        self.image = QLabel("Фото не предоставлено\nисточником Majestic")
+        self.image.setTextFormat(Qt.PlainText); self.image.setAlignment(Qt.AlignCenter); self.image.setMinimumSize(150, 120)
+        self.image.setStyleSheet("background:#1a1619;border:1px dashed #51434b;border-radius:8px;color:#a99ba2;")
         self.period = QComboBox(); self.period.addItems(["Неделя", "Месяц"]); self.period.currentIndexChanged.connect(lambda: self.select(self.item))
-        self.avg = QLabel(); self.price = QSpinBox(maximum=2_000_000_000, prefix="$ "); self.chart = Chart(); self.chart.setMinimumHeight(130)
-        g.addWidget(self.search, 0, 0); g.addWidget(self.auto, 0, 1); g.addWidget(self.found, 1, 0); g.addWidget(card(self.title), 2, 0)
-        g.addWidget(card(self.period, self.avg, self.price, button("В мой закуп", self.add_current), self.chart), 1, 1, 2, 1)
+        self.avg = QLabel(); self.market_price = QLabel("Рыночная оценка: выберите предмет")
+        self.price = QSpinBox(maximum=2_000_000_000, prefix="$ ")
+        self.price.valueChanged.connect(self.update_profit)
+        self.profit = QLabel("Введите цену покупки")
+        self.chart = Chart(); self.chart.setMinimumHeight(130)
+        g.addWidget(self.search, 0, 0); g.addWidget(self.auto, 0, 1); g.addWidget(self.found, 1, 0)
+        g.addWidget(card(self.image, self.title), 2, 0)
+        g.addWidget(card(self.period, self.market_price, self.avg, QLabel("Цена покупки (или цена с экрана OCR)"),
+                         self.price, self.profit, button("В мой закуп", self.add_current), self.chart), 1, 1, 2, 1)
         g.addWidget(button("Тест: загрузить картинку тултипа", self.simulate), 3, 0, 1, 2); self.tabs.addTab(s, "Поисковик")
         self.buys = table(["№", "Предмет", "Себестоимость", "Дата"])
         page("Мой закуп", self.buys, button("Продать выбранное", self.sell))
         self.sales = table(["Предмет", "Куплено за", "Продано за", "Прибыль", "ROI %", "Дата"]); page("Продажи", self.sales)
         self.filter = QLineEdit(placeholderText="Фильтр по названию или категории"); self.filter.textChanged.connect(self.reload)
-        self.prices = table(["Предмет", "Средняя 30д", "Мин.", "Выгода %", "Тренд %"]); page("Цены", self.filter, self.prices)
+        self.prices = table(["Предмет", "Средняя 30д", "Мин.", "Δ к средней %", "Тренд %"]); page("Цены", self.filter, self.prices)
         self.editor = QPlainTextEdit(json.dumps(self.cfg, ensure_ascii=False, indent=2))
         self.catalog_url = QLineEdit(self.cfg["source"].get("url", ""), placeholderText="https://example.com/api/items?server={server}")
         self.catalog_mode = QComboBox(); self.catalog_mode.addItem("JSON", "json"); self.catalog_mode.addItem("HTML", "html")
@@ -188,27 +201,33 @@ class Main(QWidget):
 
     def refresh(self):
         if self.loading: return
-        self.loading = True; self.status.setText("Обновление цен…"); cfg = dict(self.cfg)
+        self.loading = True; self.status.setText("Каталог: обновление…"); cfg = dict(self.cfg)
         def work():
             try: msg = provider.refresh(cfg)
             except Exception as e: msg = f"Не удалось обновить: {e}"
             self.bus.status.emit(msg)
         threading.Thread(target=work, daemon=True).start()
     def on_status(self, msg):
-        self.loading = False; self.status.setText(msg[:180]); self.status.setToolTip(msg); self.reload()
+        self.loading = False
+        self.status.setText(f"Каталог: {msg[:150]}")
+        self.status.setToolTip(msg); self.reload()
 
     def reload(self, *_):
-        self.names = db.names(self.cfg["server"]); fee = 1-self.cfg["fee_percent"]/100
+        market_rows = db.catalog_rows(self.cfg["server"], 30)
+        self.names = {row[0]: row[1] for row in market_rows}
+        fee = 1-self.cfg["fee_percent"]/100
         rows = db.q("SELECT id,name,buy_price,bought_at,sell_price,sold_at FROM purchases")
         fill(self.buys, [(r[0], r[1], r[2], r[3][:10]) for r in rows if r[5] is None])
         sold = [(r[1], r[2], r[4], round(r[4]*fee-r[2]), round((r[4]*fee-r[2])/r[2]*100, 1) if r[2] else 0, r[5][:10]) for r in rows if r[5]]
         fill(self.sales, sold)
         self.summary.setText(f"Предметов в кэше: {len(self.names)}<br>В закупе: {money(sum(r[2] for r in rows if r[5] is None))}<br>Чистая прибыль: <b style='color:{PINK}'>{money(sum(s[3] for s in sold))}</b>")
-        cats = dict(db.q("SELECT id,category FROM items")); out = []; f = self.filter.text().lower()
-        for i, n in self.names.items():
-            if f not in f"{n} {cats.get(i) or ''}".lower(): continue
-            avg, low, cnt = db.stats(i, 30); week = db.stats(i, 7)[0]; hist = db.history(i, 30)
-            if cnt: out.append((n, avg, low, round((avg-hist[-1][1])/avg*100, 1) if avg else 0, round((week-avg)/avg*100, 1) if week and avg else 0))
+        out = []; f = self.filter.text().lower()
+        for row in market_rows:
+            _, name, category, avg, low, count, week_avg, latest, *_ = row
+            if f not in f"{name} {category or ''}".lower(): continue
+            if count:
+                out.append((name, avg, low, round((avg-latest)/avg*100, 1) if avg and latest else 0,
+                            round((week_avg-avg)/avg*100, 1) if avg and week_avg else 0))
         fill(self.prices, out); self.find()
 
     def find(self, *_):
@@ -217,19 +236,76 @@ class Main(QWidget):
             it = QListWidgetItem(n); it.setData(Qt.UserRole, i); self.found.addItem(it)
     def select(self, iid):
         if iid not in self.names: return
-        self.item = iid; days = 7 if self.period.currentIndex() == 0 else 30
-        avg, low, cnt = db.stats(iid, days); cat, url = db.q("SELECT category,url FROM items WHERE id=?", (iid,))[0]
+        changed_item = self.item != iid
+        self.item = iid
+        if changed_item: self.price.setValue(0)
+        days = 7 if self.period.currentIndex() == 0 else 30
+        avg, low, cnt = db.stats(iid, days)
+        cat, url, photo_url = db.q("SELECT category,url,image FROM items WHERE id=?", (iid,))[0]
         current_avg = db.latest_price(iid) or avg
         market_min, market_max, sold_count = db.market_details(iid)
         self.title.setTextFormat(Qt.RichText); self.title.setOpenExternalLinks(True)
         title_name, title_category = escape(self.names[iid]), escape(cat or "Без категории")
         safe_url = escape(url, quote=True) if url else ""
         self.title.setText(f"<b>{title_name}</b><br>{title_category}" + (f"<br><a href='{safe_url}' style='color:{PINK}'>Открыть на сайте</a>" if url else ""))
+        self.image.setPixmap(QPixmap())
+        self.image.setTextFormat(Qt.PlainText)
+        self.image.setText(f"Фото недоступно\n{self.names[iid]}\nНет в данных каталога")
+        if photo_url:
+            self.load_photo(iid, photo_url)
+        self.market_value = current_avg
+        self.market_price.setText(f"Рыночная средняя (Majestic): {money(current_avg)}")
         details = f"Истор. средняя {money(avg)}, минимум {money(market_min if market_min is not None else low)}"
         if market_max is not None: details += f", максимум {money(market_max)}"
         if sold_count is not None: details += f", продаж: {sold_count}"
         self.avg.setText(f"<span style='font-size:22px;color:{PINK}'>{money(current_avg)}</span><br>{details}, наблюдений: {cnt}")
         self.chart.data = [p for _, p in db.history(iid, days)]; self.chart.update()
+        self.update_profit()
+
+    def load_photo(self, iid, url):
+        if iid in self.photo_cache:
+            path = self.photo_cache[iid]
+            pixmap = QPixmap(path)
+            if not pixmap.isNull():
+                self.image.setPixmap(pixmap.scaled(
+                    self.image.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                return
+            self.photo_cache.pop(iid, None)
+        if iid in self.photo_pending:
+            return
+        self.photo_pending.add(iid)
+        def work():
+            try:
+                path, error = image_cache.cache_image(url), ""
+            except Exception as exc:
+                path, error = "", str(exc)
+            self.bus.photo.emit(iid, path, error)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_photo(self, iid, path, error):
+        self.photo_pending.discard(iid)
+        if self.item != iid:
+            return
+        pixmap = QPixmap(path) if path else QPixmap()
+        if pixmap.isNull():
+            self.image.setText(f"Фото недоступно\n{self.names.get(iid, '')}\n{error[:100]}")
+            return
+        self.photo_cache[iid] = path
+        self.image.setPixmap(pixmap.scaled(
+            self.image.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def update_profit(self, *_):
+        market = getattr(self, "market_value", 0)
+        buy_price = self.price.value()
+        if not market or not buy_price:
+            self.profit.setText("Введите цену покупки для расчёта прибыли")
+            return
+        net = round(market*(1-self.cfg["fee_percent"]/100)-buy_price)
+        roi = net/buy_price*100
+        color = GOOD if net >= 0 else BAD
+        self.profit.setText(
+            f"<span style='color:{color}'>Оценка прибыли: {money(net)} ({roi:+.1f}%)</span>"
+        )
     def add_current(self):
         if self.item and self.price.value():
             db.buy(self.item, self.names[self.item], self.price.value()); self.reload(); self.status.setText("Добавлено в закуп")
@@ -245,7 +321,8 @@ class Main(QWidget):
 
     def scan(self, make_image):
         if self.busy: return
-        self.busy = True; names, cfg = dict(self.names), dict(self.cfg)
+        self.busy = True; self.ocr_status.setText("OCR: распознавание…")
+        names, cfg = dict(self.names), dict(self.cfg)
         def work():
             try: res = scanner.analyze(make_image(), names, cfg)
             except Exception as e: res = e
@@ -263,11 +340,13 @@ class Main(QWidget):
                 self.done = True; reg = self.cfg["region"]; self.scan(lambda: scanner.grab(*p, reg))
     def on_result(self, res):
         self.busy = False; self.last = None
-        if isinstance(res, Exception): return self.status.setText(f"OCR: {res}"[:90])
+        if isinstance(res, Exception): return self.ocr_status.setText(f"OCR: ошибка — {res}"[:90])
         hit, price = res
-        if not hit: return self.status.setText("Предмет не распознан")
+        if not hit: return self.ocr_status.setText("OCR: предмет не распознан")
         name, score, iid = hit
-        if iid not in self.names: return
+        if iid not in self.names:
+            self.ocr_status.setText(f"OCR: {name} не найден в кэше сервера")
+            return
         avg, low, _ = db.stats(iid, 30); avg = db.latest_price(iid) or avg
         market_min, market_max, sold_count = db.market_details(iid)
         self.last = (iid, name, price); self.select(iid)
@@ -280,6 +359,7 @@ class Main(QWidget):
         if market_max is not None: details += f", макс.: {money(market_max)}"
         if sold_count is not None: details += f", продаж: {sold_count}"
         self.popup.show_at(f"<b>{escape(name)}</b> ({score:.0f}%)<br>Сервер: {self.cfg['server']}<br>На экране: {money(price) if price is not None else 'нет цены'}<br>Средняя: {money(avg)}{details}{diff}")
+        self.ocr_status.setText(f"OCR: {name} ({score:.0f}%)")
 
 def demo():
     db.FILE = "demo.db"; db.init()

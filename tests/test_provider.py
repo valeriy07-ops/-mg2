@@ -31,9 +31,9 @@ class ProviderTests(unittest.TestCase):
             },
         }
 
-    @patch("provider.db.upsert")
+    @patch("provider.db.upsert_many")
     @patch("provider.requests.get")
-    def test_refresh_imports_json_for_selected_server(self, get, upsert):
+    def test_refresh_imports_json_for_selected_server(self, get, upsert_many):
         get.return_value = Mock(
             status_code=200,
             text=json.dumps({"items": [
@@ -50,13 +50,13 @@ class ProviderTests(unittest.TestCase):
             timeout=20,
             headers={"User-Agent": "Perekup/0.1"},
         )
-        row = upsert.call_args.args[1]
+        row = upsert_many.call_args.args[1][0]
         self.assertEqual((row["name"], row["price"]), ("Jacket", 1250))
         self.assertEqual(row["link"], "https://catalog.example/jacket")
 
-    @patch("provider.db.upsert")
+    @patch("provider.db.upsert_many")
     @patch("provider.requests.get")
-    def test_refresh_imports_ordinary_html(self, get, upsert):
+    def test_refresh_imports_ordinary_html(self, get, upsert_many):
         self.config["source"].update(
             mode="html",
             row=".item",
@@ -69,12 +69,17 @@ class ProviderTests(unittest.TestCase):
 
         provider.refresh(self.config)
 
-        self.assertEqual(upsert.call_args.args[1]["name"], "Jacket")
-        self.assertEqual(upsert.call_args.args[1]["price"], 1250)
+        row = upsert_many.call_args.args[1][0]
+        self.assertEqual(row["name"], "Jacket")
+        self.assertEqual(row["price"], 1250)
 
-    @patch("provider.db.upsert")
+    @patch("provider.wiki_images.load_catalog", return_value=(
+        {(0, 1, 2214, 0, 0): "https://cdn.majestic-files.net/public/master/static/clothesImages/item.webp"},
+        None,
+    ))
+    @patch("provider.db.upsert_many")
     @patch("provider._get")
-    def test_majestic_preset_reads_embedded_clothes_statistics(self, get, upsert):
+    def test_majestic_preset_reads_embedded_clothes_statistics(self, get, upsert_many, load_catalog):
         self.config.update(server="RU1")
         self.config["source"] = {
             "mode": "majestic",
@@ -107,11 +112,13 @@ class ProviderTests(unittest.TestCase):
         message = provider.refresh(self.config)
 
         self.assertIn("записей: 1", message)
+        self.assertIn("ID фото: 1/1", message)
         get.assert_called_once_with("https://majestic.market/RU1/clothes")
-        row = upsert.call_args.args[1]
+        row = upsert_many.call_args.args[1][0]
         self.assertEqual(row["name"], 'Куртка } "Тест"')
         self.assertEqual(row["price"], 7700)
         self.assertEqual((row["min_price"], row["max_price"], row["sold_count"]), (50, 70000, 127))
+        self.assertEqual(row["image"], "https://cdn.majestic-files.net/public/master/static/clothesImages/item.webp")
         self.assertIn("drawable=2214", row["category"])
 
     @patch("provider._get")
@@ -127,9 +134,41 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaisesRegex(provider.UnsupportedPageError, "RU2"):
             provider.refresh(self.config)
 
-    @patch("provider.db.upsert")
+    @patch("provider.wiki_images.load_catalog", return_value=({}, None))
+    @patch("provider.db.upsert_many")
     @patch("provider._get")
-    def test_majestic_builds_the_last_supported_server_route(self, get, upsert):
+    def test_majestic_groups_same_item_name_using_sales_weighted_average(self, get, upsert_many, load_catalog):
+        self.config.update(server="RU1")
+        self.config["source"] = {
+            "mode": "majestic",
+            "url": provider.MAJESTIC_URL_TEMPLATE,
+        }
+        payload = {
+            "serverId": "RU1",
+            "data": {
+                "serverId": "RU1",
+                "clothesStatistics": [
+                    {"itemName": "Jacket", "averagePrice": 100, "minPrice": 50,
+                     "maxPrice": 120, "soldCount": 1, "drawable": 10},
+                    {"itemName": "Jacket", "averagePrice": 300, "minPrice": 200,
+                     "maxPrice": 500, "soldCount": 3, "drawable": 11},
+                ],
+            },
+        }
+        get.return_value = f"<script>window.__DATA__={json.dumps(payload)};</script>"
+
+        provider.refresh(self.config)
+
+        rows = upsert_many.call_args.args[1]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["price"], rows[0]["min_price"], rows[0]["max_price"]), (250, 50, 500))
+        self.assertEqual(rows[0]["sold_count"], 4)
+        self.assertIn("Вариантов: 2", rows[0]["category"])
+
+    @patch("provider.wiki_images.load_catalog", return_value=({}, None))
+    @patch("provider.db.upsert_many")
+    @patch("provider._get")
+    def test_majestic_builds_the_last_supported_server_route(self, get, upsert_many, load_catalog):
         self.config.update(server="RU19")
         self.config["source"] = {"mode": "majestic", "url": provider.MAJESTIC_URL_TEMPLATE}
         payload = {
@@ -145,7 +184,7 @@ class ProviderTests(unittest.TestCase):
         provider.refresh(self.config)
 
         get.assert_called_once_with("https://majestic.market/RU19/clothes")
-        upsert.assert_called_once()
+        upsert_many.assert_called_once()
 
     @patch("provider._get")
     def test_majestic_rejects_unknown_server_route(self, get):
@@ -227,6 +266,38 @@ class ProviderTests(unittest.TestCase):
 
                 columns = {row[1] for row in db.q("PRAGMA table_info(items)")}
                 self.assertTrue({"market_min", "market_max", "sold_count"}.issubset(columns))
+            finally:
+                db.FILE = original_file
+
+    def test_refresh_populates_catalog_cache_with_one_bulk_write(self):
+        original_file = db.FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            db.FILE = os.path.join(tmp, "cache.db")
+            try:
+                db.init()
+                self.config.update(server="RU1")
+                self.config["source"] = {
+                    "mode": "majestic",
+                    "url": provider.MAJESTIC_URL_TEMPLATE,
+                }
+                payload = {
+                    "serverId": "RU1",
+                    "data": {
+                        "serverId": "RU1",
+                        "clothesStatistics": [
+                            {"itemName": f"Item {i}", "averagePrice": 100+i}
+                            for i in range(100)
+                        ],
+                    },
+                }
+                with patch("provider._get", return_value=f"<script>window.__DATA__={json.dumps(payload)};</script>"), \
+                     patch("provider.wiki_images.load_catalog", return_value=({}, None)):
+                    message = provider.refresh(self.config)
+
+                self.assertIn("записей: 100", message)
+                rows = db.catalog_rows("RU1", 30)
+                self.assertEqual(len(rows), 100)
+                self.assertEqual(db.latest_price(rows[0][0]), 100)
             finally:
                 db.FILE = original_file
 

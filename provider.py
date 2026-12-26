@@ -8,6 +8,7 @@ from bs4 import BeautifulSoup
 from soupsieve.util import SelectorSyntaxError
 
 import db
+import wiki_images
 
 
 class CatalogError(Exception):
@@ -138,6 +139,7 @@ def _rows(src, url):
             raise UnsupportedPageError(
                 f"Встроенные данные Majestic Market не содержат корректный список одежды для {server}."
             )
+        grouped = {}
         for item in data["clothesStatistics"]:
             if not isinstance(item, dict):
                 continue
@@ -149,16 +151,45 @@ def _rows(src, url):
                 f"{key}={item[key]}" for key in ("component", "drawable", "texture", "gender", "isProp")
                 if key in item
             )
+            name = name.strip()
+            row = grouped.setdefault(name, {
+                "weighted_price": 0, "weight": 0, "min_price": None, "max_price": None,
+                "sold_count": 0, "identifiers": [],
+            })
+            sold_count = parse_price(item.get("soldCount")) or 0
+            weight = sold_count or 1
+            row["weighted_price"] += parse_price(price) * weight
+            row["weight"] += weight
+            min_price = parse_price(item.get("minPrice"))
+            max_price = parse_price(item.get("maxPrice"))
+            if min_price is not None:
+                row["min_price"] = min_price if row["min_price"] is None else min(row["min_price"], min_price)
+            if max_price is not None:
+                row["max_price"] = max_price if row["max_price"] is None else max(row["max_price"], max_price)
+            row["sold_count"] += sold_count
+            if identifier and identifier not in row["identifiers"]:
+                row["identifiers"].append(identifier)
+            clothing_id = tuple(item.get(key) for key in wiki_images.IDENTIFIER_FIELDS)
+            if all(isinstance(value, int) and not isinstance(value, bool) for value in clothing_id):
+                if clothing_id not in row.setdefault("wiki_ids", []):
+                    row["wiki_ids"].append(clothing_id)
+        for name, row in grouped.items():
+            identifiers = row["identifiers"]
+            identifier_text = "; ".join(identifiers)
+            category = f"ID: {identifier_text}" if len(identifiers) == 1 else (
+                f"Вариантов: {len(identifiers)}; ID: {identifier_text}" if identifiers else None
+            )
             yield {
                 "name": name,
-                "price": price,
+                "price": round(row["weighted_price"] / row["weight"]),
                 "date": db.now(),
                 "server": server,
                 "link": url,
-                "category": f"ID: {identifier}" if identifier else None,
-                "min_price": item.get("minPrice"),
-                "max_price": item.get("maxPrice"),
-                "sold_count": item.get("soldCount"),
+                "category": category,
+                "min_price": row["min_price"],
+                "max_price": row["max_price"],
+                "sold_count": row["sold_count"],
+                "_wiki_ids": row.get("wiki_ids", []),
             }
         return
     if mode == "json":
@@ -215,6 +246,7 @@ def refresh(cfg):
     if src.get("mode") == "majestic" and server not in MAJESTIC_SERVER_IDS:
         raise UnsupportedPageError("Источник Majestic Market поддерживает серверы RU1–RU19.")
     url = src["url"].replace("{server}", server)
+    imported = []
     rows = _rows(src, url)
     for row in rows:
         price = parse_price(row.get("price") or "")
@@ -227,10 +259,31 @@ def refresh(cfg):
         for key in ("link", "image"):
             if row.get(key):
                 row[key] = urljoin(url, row[key])
-        db.upsert(server, row)
-        count += 1
+        imported.append(row)
+    photo_warning = None
+    image_index = {}
+    if src.get("mode") == "majestic":
+        image_index, photo_warning = wiki_images.load_catalog()
+        target_ids = set()
+        for row in imported:
+            item_ids = row.pop("_wiki_ids", [])
+            target_ids.update(item_ids)
+            for identifier in item_ids:
+                if identifier in image_index:
+                    row["image"] = image_index[identifier]
+                    break
+    count = len(imported)
+    if imported:
+        db.upsert_many(server, imported)
     if count:
-        return f"Обновлено {dt.datetime.now():%H:%M}, записей: {count}"
+        message = f"Обновлено {dt.datetime.now():%H:%M}, записей: {count}"
+        if src.get("mode") == "majestic":
+            image_count = sum(bool(row.get("image")) for row in imported)
+            matched_ids = target_ids.intersection(image_index)
+            message += f", фото товаров: {image_count}/{count}, ID фото: {len(matched_ids)}/{len(target_ids)}"
+            if photo_warning:
+                message += f"; {photo_warning}"
+        return message
     raise UnsupportedPageError(
         "Не найдены товары с названием и ценой. Проверьте формат ответа и поля/селекторы каталога."
     )

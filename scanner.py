@@ -1,4 +1,5 @@
 import os, re, mss, pytesseract
+from functools import lru_cache
 import config
 from PIL import Image, ImageOps, ImageStat
 from rapidfuzz import process, fuzz, utils
@@ -15,7 +16,7 @@ def ocr(img, cmd=""):
     if cmd: pytesseract.pytesseract.tesseract_cmd = cmd
     g = ImageOps.grayscale(img)
     if ImageStat.Stat(g).mean[0] < 128: g = ImageOps.invert(g)
-    g = g.resize((g.width*3, g.height*3), Image.LANCZOS)
+    g = g.resize((g.width*2, g.height*2), Image.LANCZOS)
     return pytesseract.image_to_string(g, lang="rus+eng", config="--psm 6", timeout=3)
 
 def screen_price(text):
@@ -27,13 +28,27 @@ def screen_price(text):
 
 def norm(s): return utils.default_process(s.replace("ё", "е"))
 
+@lru_cache(maxsize=2)
+def _search_index(entries):
+    candidates = []
+    labels = {}
+    for iid, name in entries:
+        normalized = norm(name)
+        if normalized:
+            candidates.append(normalized)
+            labels.setdefault(normalized, (name, iid))
+    return tuple(candidates), labels
+
 def match(text, names, minimum):
+    candidates, labels = _search_index(tuple(names.items()))
     best = None
     for line in text.splitlines():
         if sum(c.isalpha() for c in line) < 3: continue
-        hit = process.extractOne(line, names, scorer=fuzz.token_sort_ratio, processor=norm, score_cutoff=minimum)
-        if hit and (not best or hit[1] > best[1]): best = hit
-    return best  # (name, score, item_id)
+        hit = process.extractOne(norm(line), candidates, scorer=fuzz.token_sort_ratio, score_cutoff=minimum)
+        if hit and (not best or hit[1] > best[1]):
+            name, iid = labels[hit[0]]
+            best = (name, hit[1], iid)
+    return best
 
 def analyze(img, names, cfg):
     text = ocr(img, cfg["tesseract_cmd"])
