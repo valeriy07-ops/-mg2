@@ -38,6 +38,8 @@ CHALLENGE_MARKERS = (
     "подтвердите, что вы человек",
     "проверка безопасности",
 )
+MAJESTIC_SERVER_IDS = tuple(f"RU{i}" for i in range(1, 20))
+MAJESTIC_URL_TEMPLATE = "https://majestic.market/{server}/clothes"
 
 
 def parse_price(s):
@@ -82,6 +84,83 @@ def _get(url):
 
 def _rows(src, url):
     mode = src.get("mode", "json")
+    if mode == "majestic":
+        parsed = urlparse(url)
+        server = parsed.path.strip("/").split("/")[0] if parsed.path else ""
+        if (server not in MAJESTIC_SERVER_IDS or parsed.scheme != "https"
+                or parsed.netloc.lower() != "majestic.market"
+                or parsed.path != f"/{server}/clothes" or parsed.query or parsed.fragment):
+            raise UnsupportedPageError(
+                "Для источника Majestic Market используйте адрес "
+                "https://majestic.market/{server}/clothes и сервер RU1–RU19."
+            )
+        soup = BeautifulSoup(_get(url), "html.parser")
+        payload = None
+        for script in soup.find_all("script"):
+            script_text = script.string or script.get_text()
+            marker = re.search(r"window\.__DATA__\s*=", script_text)
+            if not marker:
+                continue
+            start = script_text.find("{", marker.end())
+            if start < 0:
+                break
+            depth, in_string, escaped = 0, False, False
+            for index in range(start, len(script_text)):
+                char = script_text[index]
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        in_string = False
+                    continue
+                if char == '"':
+                    in_string = True
+                elif char == "{":
+                    depth += 1
+                elif char == "}":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            payload = json.loads(script_text[start:index + 1])
+                        except json.JSONDecodeError as exc:
+                            raise UnsupportedPageError(
+                                "Встроенные данные Majestic Market имеют неверный формат JSON."
+                            ) from exc
+                        break
+            break
+        if not isinstance(payload, dict):
+            raise UnsupportedPageError("На странице не найдены данные window.__DATA__ для каталога.")
+        data = payload.get("data")
+        if (payload.get("serverId") != server or not isinstance(data, dict)
+                or data.get("serverId") != server or not isinstance(data.get("clothesStatistics"), list)):
+            raise UnsupportedPageError(
+                f"Встроенные данные Majestic Market не содержат корректный список одежды для {server}."
+            )
+        for item in data["clothesStatistics"]:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("itemName")
+            price = item.get("averagePrice")
+            if not isinstance(name, str) or not name.strip() or parse_price(price) is None:
+                continue
+            identifier = ", ".join(
+                f"{key}={item[key]}" for key in ("component", "drawable", "texture", "gender", "isProp")
+                if key in item
+            )
+            yield {
+                "name": name,
+                "price": price,
+                "date": db.now(),
+                "server": server,
+                "link": url,
+                "category": f"ID: {identifier}" if identifier else None,
+                "min_price": item.get("minPrice"),
+                "max_price": item.get("maxPrice"),
+                "sold_count": item.get("soldCount"),
+            }
+        return
     if mode == "json":
         try:
             data = json.loads(_get(url))
@@ -133,6 +212,8 @@ def refresh(cfg):
     src, server, count = cfg["source"], cfg["server"], 0
     if not src.get("url"):
         return "Укажите URL каталога в настройках"
+    if src.get("mode") == "majestic" and server not in MAJESTIC_SERVER_IDS:
+        raise UnsupportedPageError("Источник Majestic Market поддерживает серверы RU1–RU19.")
     url = src["url"].replace("{server}", server)
     rows = _rows(src, url)
     for row in rows:

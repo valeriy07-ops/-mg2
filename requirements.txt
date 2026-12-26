@@ -6,4 +6,3 @@ rapidfuzz
 pynput
 requests
 beautifulsoup4
-# только для "browser": true

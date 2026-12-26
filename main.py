@@ -1,4 +1,5 @@
 import os, sys, json, threading, datetime as dt
+from html import escape
 from PySide6.QtCore import Qt, QTimer, QObject, Signal, QPointF
 from PySide6.QtGui import QCursor, QPainter, QPen, QColor
 from PySide6.QtWidgets import *
@@ -101,7 +102,9 @@ class Main(QWidget):
         self.editor = QPlainTextEdit(json.dumps(self.cfg, ensure_ascii=False, indent=2))
         self.catalog_url = QLineEdit(self.cfg["source"].get("url", ""), placeholderText="https://example.com/api/items?server={server}")
         self.catalog_mode = QComboBox(); self.catalog_mode.addItem("JSON", "json"); self.catalog_mode.addItem("HTML", "html")
+        self.catalog_mode.addItem("Majestic Market — одежда", "majestic")
         self.catalog_mode.setCurrentIndex(max(0, self.catalog_mode.findData(self.cfg["source"].get("mode", "json"))))
+        self.catalog_mode.currentIndexChanged.connect(self.apply_catalog_mode)
         self.servers_list = QListWidget(); self.servers_list.addItems(self.cfg["servers"])
         self.servers_list.setMaximumHeight(100)
         if self.cfg["server"]:
@@ -119,7 +122,22 @@ class Main(QWidget):
         self.editor.setMaximumHeight(140)
 
     def set_server(self, s):
+        if s not in self.cfg["servers"] and self.catalog_mode.currentData() == "majestic":
+            self.status.setText("Сначала сохраните пресет Majestic Market")
+            return
         self.cfg["server"] = s; config.save(self.cfg); self.item = self.last = None; self.reload(); self.refresh()
+
+    def apply_catalog_mode(self, *_):
+        if self.catalog_mode.currentData() != "majestic":
+            return
+        self.catalog_url.setText(provider.MAJESTIC_URL_TEMPLATE)
+        servers = list(provider.MAJESTIC_SERVER_IDS)
+        self.servers_list.clear(); self.servers_list.addItems(servers)
+        active = self.server.currentText() if self.server.currentText() in servers else servers[0]
+        self.server.blockSignals(True); self.server.clear(); self.server.addItems(servers)
+        self.server.setCurrentText(active); self.server.blockSignals(False)
+        matches = self.servers_list.findItems(active, Qt.MatchExactly)
+        if matches: self.servers_list.setCurrentItem(matches[0])
     def pin(self, on): self.setWindowFlag(Qt.WindowStaysOnTopHint, on); self.show()
     def compact(self):
         v = self.tabs.isVisible(); self.tabs.setVisible(not v)
@@ -147,7 +165,9 @@ class Main(QWidget):
         config.save(new); self.cfg = config.load()
         self.editor.setPlainText(json.dumps(self.cfg, ensure_ascii=False, indent=2))
         self.catalog_url.setText(self.cfg["source"].get("url", ""))
+        self.catalog_mode.blockSignals(True)
         self.catalog_mode.setCurrentIndex(max(0, self.catalog_mode.findData(self.cfg["source"].get("mode", "json"))))
+        self.catalog_mode.blockSignals(False)
         self.servers_list.clear(); self.servers_list.addItems(self.cfg["servers"])
         self.server.blockSignals(True); self.server.clear(); self.server.addItems(self.cfg["servers"])
         self.server.setCurrentText(self.cfg["server"]); self.server.blockSignals(False); self.reload(); self.refresh()
@@ -199,9 +219,16 @@ class Main(QWidget):
         if iid not in self.names: return
         self.item = iid; days = 7 if self.period.currentIndex() == 0 else 30
         avg, low, cnt = db.stats(iid, days); cat, url = db.q("SELECT category,url FROM items WHERE id=?", (iid,))[0]
+        current_avg = db.latest_price(iid) or avg
+        market_min, market_max, sold_count = db.market_details(iid)
         self.title.setTextFormat(Qt.RichText); self.title.setOpenExternalLinks(True)
-        self.title.setText(f"<b>{self.names[iid]}</b><br>{cat or 'Без категории'}" + (f"<br><a href='{url}' style='color:{PINK}'>Открыть на сайте</a>" if url else ""))
-        self.avg.setText(f"<span style='font-size:22px;color:{PINK}'>{money(avg)}</span><br>минимум {money(low)}, цен за период: {cnt}")
+        title_name, title_category = escape(self.names[iid]), escape(cat or "Без категории")
+        safe_url = escape(url, quote=True) if url else ""
+        self.title.setText(f"<b>{title_name}</b><br>{title_category}" + (f"<br><a href='{safe_url}' style='color:{PINK}'>Открыть на сайте</a>" if url else ""))
+        details = f"Истор. средняя {money(avg)}, минимум {money(market_min if market_min is not None else low)}"
+        if market_max is not None: details += f", максимум {money(market_max)}"
+        if sold_count is not None: details += f", продаж: {sold_count}"
+        self.avg.setText(f"<span style='font-size:22px;color:{PINK}'>{money(current_avg)}</span><br>{details}, наблюдений: {cnt}")
         self.chart.data = [p for _, p in db.history(iid, days)]; self.chart.update()
     def add_current(self):
         if self.item and self.price.value():
@@ -241,13 +268,18 @@ class Main(QWidget):
         if not hit: return self.status.setText("Предмет не распознан")
         name, score, iid = hit
         if iid not in self.names: return
-        avg, low, _ = db.stats(iid, 30); self.last = (iid, name, price); self.select(iid)
+        avg, low, _ = db.stats(iid, 30); avg = db.latest_price(iid) or avg
+        market_min, market_max, sold_count = db.market_details(iid)
+        self.last = (iid, name, price); self.select(iid)
         diff = ""
         if price is not None:
             self.price.setValue(price)
             if avg:
                 d = price-avg; diff = f"<br><b style='color:{GOOD if d <= 0 else BAD}'>{'+' if d > 0 else '−'}{money(abs(d))} ({d/avg*100:+.1f}%)</b>"
-        self.popup.show_at(f"<b>{name}</b> ({score:.0f}%)<br>Сервер: {self.cfg['server']}<br>На экране: {money(price) if price is not None else 'нет цены'}<br>Средняя: {money(avg)}, мин.: {money(low)}{diff}")
+        details = f", мин.: {money(market_min if market_min is not None else low)}"
+        if market_max is not None: details += f", макс.: {money(market_max)}"
+        if sold_count is not None: details += f", продаж: {sold_count}"
+        self.popup.show_at(f"<b>{escape(name)}</b> ({score:.0f}%)<br>Сервер: {self.cfg['server']}<br>На экране: {money(price) if price is not None else 'нет цены'}<br>Средняя: {money(avg)}{details}{diff}")
 
 def demo():
     db.FILE = "demo.db"; db.init()

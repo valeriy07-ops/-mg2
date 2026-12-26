@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -71,6 +72,90 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(upsert.call_args.args[1]["name"], "Jacket")
         self.assertEqual(upsert.call_args.args[1]["price"], 1250)
 
+    @patch("provider.db.upsert")
+    @patch("provider._get")
+    def test_majestic_preset_reads_embedded_clothes_statistics(self, get, upsert):
+        self.config.update(server="RU1")
+        self.config["source"] = {
+            "mode": "majestic",
+            "url": provider.MAJESTIC_URL_TEMPLATE,
+        }
+        payload = {
+            "serverId": "RU1",
+            "section": "clothes",
+            "data": {
+                "serverId": "RU1",
+                "serverName": "New York",
+                "clothesStatistics": [
+                    {
+                        "itemName": 'Куртка } "Тест"',
+                        "averagePrice": 7700,
+                        "minPrice": 50,
+                        "maxPrice": 70000,
+                        "soldCount": 127,
+                        "component": 1,
+                        "drawable": 2214,
+                        "texture": 0,
+                        "gender": 0,
+                        "isProp": 0,
+                    }
+                ],
+            },
+        }
+        get.return_value = f"<html><script>window.__DATA__={json.dumps(payload, ensure_ascii=False)};</script></html>"
+
+        message = provider.refresh(self.config)
+
+        self.assertIn("записей: 1", message)
+        get.assert_called_once_with("https://majestic.market/RU1/clothes")
+        row = upsert.call_args.args[1]
+        self.assertEqual(row["name"], 'Куртка } "Тест"')
+        self.assertEqual(row["price"], 7700)
+        self.assertEqual((row["min_price"], row["max_price"], row["sold_count"]), (50, 70000, 127))
+        self.assertIn("drawable=2214", row["category"])
+
+    @patch("provider._get")
+    def test_majestic_server_must_match_bootstrap(self, get):
+        self.config.update(server="RU2")
+        self.config["source"] = {"mode": "majestic", "url": provider.MAJESTIC_URL_TEMPLATE}
+        payload = {
+            "serverId": "RU1",
+            "data": {"serverId": "RU1", "clothesStatistics": []},
+        }
+        get.return_value = f"<script>window.__DATA__={json.dumps(payload)};</script>"
+
+        with self.assertRaisesRegex(provider.UnsupportedPageError, "RU2"):
+            provider.refresh(self.config)
+
+    @patch("provider.db.upsert")
+    @patch("provider._get")
+    def test_majestic_builds_the_last_supported_server_route(self, get, upsert):
+        self.config.update(server="RU19")
+        self.config["source"] = {"mode": "majestic", "url": provider.MAJESTIC_URL_TEMPLATE}
+        payload = {
+            "serverId": "RU19",
+            "data": {
+                "serverId": "RU19",
+                "serverName": "Test server",
+                "clothesStatistics": [{"itemName": "Coat", "averagePrice": 20}],
+            },
+        }
+        get.return_value = f"<script>window.__DATA__={json.dumps(payload)};</script>"
+
+        provider.refresh(self.config)
+
+        get.assert_called_once_with("https://majestic.market/RU19/clothes")
+        upsert.assert_called_once()
+
+    @patch("provider._get")
+    def test_majestic_rejects_unknown_server_route(self, get):
+        self.config.update(server="RU20")
+        self.config["source"] = {"mode": "majestic", "url": provider.MAJESTIC_URL_TEMPLATE}
+
+        with self.assertRaisesRegex(provider.UnsupportedPageError, "RU1–RU19"):
+            provider.refresh(self.config)
+
+
     @patch("provider.requests.get")
     def test_challenge_page_is_reported_without_browser_automation(self, get):
         get.return_value = Mock(status_code=200, text="<title>Checking your browser</title>")
@@ -111,7 +196,8 @@ class ProviderTests(unittest.TestCase):
             db.FILE = os.path.join(tmp, "prices.db")
             try:
                 db.init()
-                db.upsert("Memphis", {"name": "Jacket", "price": 100, "date": "2026-01-01T00:00"})
+                db.upsert("Memphis", {"name": "Jacket", "price": 100, "date": "2026-01-01T00:00",
+                                      "min_price": 50, "max_price": 250, "sold_count": 7})
                 db.upsert("Oasis", {"name": "Jacket", "price": 200, "date": "2026-01-01T00:00"})
                 memphis_id = db.names("Memphis")
                 oasis_id = db.names("Oasis")
@@ -119,6 +205,28 @@ class ProviderTests(unittest.TestCase):
                 self.assertNotEqual(next(iter(memphis_id)), next(iter(oasis_id)))
                 self.assertEqual(db.stats(next(iter(memphis_id)), 10000)[0], 100)
                 self.assertEqual(db.stats(next(iter(oasis_id)), 10000)[0], 200)
+                self.assertEqual(db.market_details(next(iter(memphis_id))), (50, 250, 7))
+                self.assertEqual(db.latest_price(next(iter(memphis_id))), 100)
+            finally:
+                db.FILE = original_file
+
+    def test_init_adds_market_statistics_to_an_existing_database(self):
+        original_file = db.FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            db.FILE = os.path.join(tmp, "existing.db")
+            try:
+                connection = sqlite3.connect(db.FILE)
+                try:
+                    connection.execute(
+                        "CREATE TABLE items(id INTEGER PRIMARY KEY, server TEXT, name TEXT, "
+                        "category TEXT, url TEXT, image TEXT, UNIQUE(server,name))"
+                    )
+                finally:
+                    connection.close()
+                db.init()
+
+                columns = {row[1] for row in db.q("PRAGMA table_info(items)")}
+                self.assertTrue({"market_min", "market_max", "sold_count"}.issubset(columns))
             finally:
                 db.FILE = original_file
 
